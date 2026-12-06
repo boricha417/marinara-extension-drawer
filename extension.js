@@ -19,6 +19,9 @@
     "[role='menu']", "[role='listbox']", "[role='status']", "[role='alert']",
     "[aria-hidden='true']",
   ].join(",");
+  const BTN_SELECTOR = "button, a, [role='button']";
+  // 런처 상자 안에 "누를 것"이 몇 개 보이는지 셀 때 쓴다. 둘 이상이면 런처가 아니라 작은 창이다.
+  const INTERACTIVE_SELECTOR = "button, a[href], [role='button'], input, select, textarea";
 
   const SVG_DRAWER = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8.5 12 3 3 8.5"/><path d="M3 8.5h18v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11Z"/><path d="M3 13.5h6.5a2.5 2.5 0 0 0 5 0H21"/></svg>`;
   const SVG_GEAR = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.56-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1.02-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.56 1.02H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.56 1.03Z"/></svg>`;
@@ -127,12 +130,24 @@
     el._exdTimer = setTimeout(() => el.classList.remove("is-show"), 2600);
   }
 
+  // data-* 속성 이름들(서랍 자신의 표식은 빼고)
+  function dataAttrNames(el) {
+    return Array.from(el.attributes || []).map((a) => a.name).filter((n) => n.startsWith("data-") && !n.startsWith("data-exd"));
+  }
+
   function signatureOf(el) {
     if (el.id) return "#" + el.id;
-    const btn = el.matches("button,a,[role='button']") ? el : el.querySelector("button,a,[role='button']");
+    const btn = el.matches(BTN_SELECTOR) ? el : el.querySelector(BTN_SELECTOR);
     const cls = Array.from(el.classList).slice(0, 2).join(".");
     const label = (el.getAttribute("aria-label") || el.title || btn?.getAttribute("aria-label") || btn?.title || "").trim();
-    return el.tagName.toLowerCase() + (cls ? "." + cls : "") + (label ? "@" + label : "");
+    let sig = el.tagName.toLowerCase() + (cls ? "." + cls : "") + (label ? "@" + label : "");
+    // 아이디·클래스·이름이 다 없는 맨 태그(예: 연재관의 섀도 호스트 div)는 "div" 하나로는 아무것도 구분이 안 되므로
+    // data-* 속성 이름을 붙인다. 다른 경우는 예전 서명 그대로(순서·제외 목록이 서명으로 저장되어 있다).
+    if (!cls && !label) {
+      const names = dataAttrNames(el).slice(0, 2);
+      if (names.length) sig += names.map((n) => `[${n}]`).join("");
+    }
+    return sig;
   }
 
   // Shadow DOM(격리 공간) 안에 버튼을 두는 확장(예: 익명 커뮤니티)도 다루기 위한 헬퍼들
@@ -142,44 +157,127 @@
   }
 
   const launcherSized = (r) => r.width >= 14 && r.height >= 14 && r.width <= 170 && r.height <= 170;
+  const tooBigForLauncher = (r) => r.width > 170 || r.height > 170;
+  // display:none(조상 포함)이면 상자가 없다. visibility로 숨긴 것은 상자가 그대로 있다.
+  const hasBox = (el) => el.getClientRects().length > 0;
+  const parentAcross = (n, host) => (n === host ? null : n.parentNode instanceof ShadowRoot ? n.parentNode.host : n.parentElement);
 
-  // 보이는 상태의 섀도 호스트 안에서 떠 있는 작은 런처 버튼을 찾는다
-  function shadowLauncherOf(el) {
-    if (!el.shadowRoot) return null;
-    try {
-      const buttons = el.shadowRoot.querySelectorAll("button, a, [role='button']");
-      for (const child of buttons) {
-        if (child.dataset.exdHidden !== undefined) return child; // 우리가 숨겨 둔 런처는 그대로 런처로 본다
+  // 상자 안에 보이는 "누를 것"이 몇 개인지(2에서 멈춘다). 상자가 호스트면 섀도 안 전체를 센다.
+  function countInteractive(box, host) {
+    let n = 0;
+    if (box !== host && box.matches(INTERACTIVE_SELECTOR) && hasBox(box)) n++;
+    const scope = box === host ? host.shadowRoot : box;
+    for (const x of scope.querySelectorAll(INTERACTIVE_SELECTOR)) {
+      if (hasBox(x) && ++n > 1) break;
+    }
+    return n;
+  }
+
+  // 섀도 호스트 안의 런처 찾기: "떠 있는(fixed/absolute) 작은 상자 안에 누를 것이 하나뿐인 버튼".
+  //  - 버튼 자신이 떠 있으면 상자 = 버튼 (연재관의 「연재관」 탭)
+  //  - 버튼은 흐름 안이고 감싼 상자가 떠 있으면 상자 = 그 상자 (세계 중계판의 접힌 막대·꺼진 점)
+  //  - 호스트가 런처 크기로 떠 있으면 상자 = 호스트 (이면 SIDE B)
+  // 큰 창(연재관 창, 펼친 중계판) 안의 버튼은 작아도 런처가 아니다. 단, 화면 전체를 덮어도 클릭이 통과하는
+  // 층(pointer-events:none — 세계 중계판의 호스트)은 건너뛴다. 상자 안에 누를 것이 둘 이상 보이면
+  // 런처가 아니라 작은 창(안내 카드가 열린 점 등)으로 본다.
+  // 결과는 { button, box } 또는 null. 상태가 바뀌면 결과도 바뀌므로 매번 새로 잰다(스캔 한 번 안에서만 재사용).
+  let launcherCache = null;
+  function findShadowLauncher(host) {
+    if (!host?.shadowRoot) return null;
+    if (launcherCache?.has(host)) return launcherCache.get(host);
+    let result = null;
+    try { result = measureShadowLauncher(host); } catch {}
+    launcherCache?.set(host, result);
+    return result;
+  }
+
+  function measureShadowLauncher(host) {
+    const memo = new Map();
+    const info = (n) => {
+      let v = memo.get(n);
+      if (!v) {
+        const cs = getComputedStyle(n);
+        const floating = cs.position === "fixed" || cs.position === "absolute";
+        // 우리가 숨긴 상자도 pointer-events:none이지만 통과 층은 아니다
+        const passThrough = cs.pointerEvents === "none" && n.dataset?.exdHidden === undefined;
+        v = { floating, passThrough, rect: floating ? n.getBoundingClientRect() : null };
+        memo.set(n, v);
       }
-      // 버튼이 아니라 호스트 쪽이 떠 있는 확장도 있다(이면 SIDE B의 #side-b-launcher-root: 호스트가 fixed,
-      // 안쪽 버튼은 흐름 안). 호스트가 런처 크기로 떠 있으면 안쪽 버튼은 떠 있지 않아도 런처로 본다.
-      // 크기 제한이 있어서, 화면을 덮는 실행 화면 호스트(버튼이 잔뜩 든 패널)는 여기에 걸리지 않는다.
-      let hostFloats = false;
-      const hostStyle = getComputedStyle(el);
-      if ((hostStyle.position === "fixed" || hostStyle.position === "absolute")
-        && hostStyle.display !== "none" && hostStyle.visibility !== "hidden") {
-        hostFloats = launcherSized(el.getBoundingClientRect());
+      return v;
+    };
+    for (const b of host.shadowRoot.querySelectorAll(BTN_SELECTOR)) {
+      if (!hasBox(b)) continue;
+      const cs = getComputedStyle(b);
+      if (cs.display === "none") continue;
+      if (cs.visibility === "hidden" && !b.closest("[data-exd-hidden]")) continue; // 우리가 숨긴 것은 보이는 것으로 친다
+      if (!launcherSized(b.getBoundingClientRect())) continue;
+      let box = null, inPanel = false;
+      for (let n = b; n; n = parentAcross(n, host)) {
+        const v = info(n);
+        if (!v.floating) continue;
+        if (tooBigForLauncher(v.rect)) {
+          if (n !== b && v.passThrough) continue;
+          inPanel = true;
+          break;
+        }
+        if (v.rect.width >= 14 && v.rect.height >= 14) box = n; // 가장 바깥의 작은 떠 있는 상자
       }
-      for (const child of buttons) {
-        const cs = getComputedStyle(child);
-        if (!hostFloats && cs.position !== "fixed" && cs.position !== "absolute") continue;
-        if (cs.display === "none" || cs.visibility === "hidden") continue;
-        if (launcherSized(child.getBoundingClientRect())) return child;
-      }
-    } catch {}
+      if (inPanel || !box) continue;
+      if (countInteractive(box, host) > 1) continue;
+      return { button: b, box };
+    }
     return null;
   }
 
-  function innerButtonOf(el) {
-    if (el.matches("button,a,[role='button']")) return el;
-    return el.querySelector("button,a,[role='button']") || shadowLauncherOf(el) || shadowQuery(el, "button, a, [role='button']");
+  function shadowLauncherOf(el) {
+    return findShadowLauncher(el)?.button || null;
   }
 
-  // 숨길 대상: 섀도 호스트는 실행 화면(패널)도 같은 호스트 안에 있으므로
-  // 호스트 전체가 아니라 안쪽 런처 버튼만 숨긴다
+  // 떠 있는 런처를 못 찾았을 때의 마지막 수단: 호스트 자체가 런처 크기이고 안에 누를 것이 하나뿐이면 그 버튼.
+  // (1.4.1까지는 무조건 섀도 안 첫 버튼을 썼다. 연재관처럼 창이 열리며 런처가 사라지면 창 안의 「설정」을
+  // 숨기고, 세계 중계판처럼 펼친 창이면 「세계 갱신」을 누를 수도 있었다.)
+  function smallHostButton(host) {
+    try {
+      if (!launcherSized(host.getBoundingClientRect())) return null;
+      if (countInteractive(host, host) > 1) return null;
+      return shadowQuery(host, BTN_SELECTOR);
+    } catch { return null; }
+  }
+
+  // 클릭을 전달할 버튼. 섀도 호스트에 지금 런처가 없으면(창이 열려 있음 등) null — 아무 버튼이나 누르지 않는다.
+  function innerButtonOf(el) {
+    if (el.matches(BTN_SELECTOR)) return el;
+    const light = el.querySelector(BTN_SELECTOR);
+    if (light) return light;
+    if (!el.shadowRoot) return null;
+    return shadowLauncherOf(el) || smallHostButton(el);
+  }
+
+  // 숨길 대상: 섀도 호스트는 실행 화면(패널)도 같은 호스트 안에 있으므로 호스트 전체가 아니라 런처만 숨긴다.
+  // 버튼을 감싼 작은 위젯(세계 중계판의 접힌 막대)은 위젯째 숨긴다(버튼만 숨기면 빈 막대가 남는다).
+  // 지금 런처가 없으면 null — 아무것도 숨기지 않는다.
   function hideTargetOf(el) {
     if (!el.shadowRoot) return el;
-    return shadowLauncherOf(el) || shadowQuery(el, "button, a, [role='button']") || el;
+    const found = findShadowLauncher(el);
+    if (found) return found.box === el ? found.button : found.box;
+    return smallHostButton(el);
+  }
+
+  // 누르는 동안 타일 자리로 옮길 요소. 버튼을 감싼 위젯은 위젯 자체가 열리는 창이라 버튼만 빼내 옮기면
+  // 어색하므로(위젯이 비고 버튼만 서랍 옆에 남는다) 옮기지 않는다.
+  function anchorTargetOf(el) {
+    if (!el.shadowRoot) return innerButtonOf(el) || el;
+    const found = findShadowLauncher(el);
+    if (found) return found.box === found.button || found.box === el ? found.button : null;
+    return smallHostButton(el);
+  }
+
+  // 알림 숫자를 셀 범위. 섀도 호스트는 런처 상자 안만 센다(펼친 창 속 숫자를 알림으로 오인하지 않게).
+  function alarmRootOf(el) {
+    if (!el?.shadowRoot) return el;
+    const found = findShadowLauncher(el);
+    if (found) return found.box;
+    return smallHostButton(el) ? el : null;
   }
 
   // 원본 런처는 display:none이 아니라 visibility로 숨긴다.
@@ -187,7 +285,9 @@
   // (예: API 잔액 위젯)이 화면 구석에 열리거나 동작이 어긋난다. visibility:hidden은 자리와 크기를
   // 그대로 두면서 클릭·포커스·접근성 트리에서만 빠지므로 원본 확장 입장에선 "보이는" 버튼과 같다.
   // 흐름 안(in-flow)에 있는 버튼(툴바 안 아이콘 등)은 빈칸이 남지 않도록 absolute로 띄워 둔다.
+  // 되돌릴 땐 숨기기 전 인라인 값으로 정확히 돌린다(세계 중계판처럼 숨김↔보임을 자주 오가는 위젯 대응).
   const HIDE_PROPS = ["visibility", "pointer-events", "position"];
+  const hiddenSaved = new WeakMap(); // el -> [[prop, value, priority]...]
   function setHidden(el, hidden) {
     if (!el) return;
     if (hidden) {
@@ -195,6 +295,7 @@
       let pos = "";
       try { pos = getComputedStyle(el).position; } catch {}
       markDirty();
+      hiddenSaved.set(el, HIDE_PROPS.map((p) => [p, el.style.getPropertyValue(p), el.style.getPropertyPriority(p)]));
       el.dataset.exdHidden = "";
       el.style.setProperty("visibility", "hidden", "important");
       el.style.setProperty("pointer-events", "none", "important");
@@ -202,35 +303,100 @@
     } else {
       unanchor(el); // 클릭 중 옮겨 둔 상태라면 먼저 원위치(아래에서 지우는 속성을 나중에 다시 덮지 않도록)
       if (el.dataset.exdHidden !== undefined) {
+        markDirty();
         delete el.dataset.exdHidden;
-        for (const p of HIDE_PROPS) el.style.removeProperty(p);
+        const saved = hiddenSaved.get(el);
+        hiddenSaved.delete(el);
+        for (const p of HIDE_PROPS) {
+          const s = saved?.find((x) => x[0] === p);
+          if (s && s[1]) el.style.setProperty(p, s[1], s[2]);
+          else el.style.removeProperty(p);
+        }
       }
-      el.style.removeProperty("display"); // 예전 판(display:none 방식)의 잔여 정리
     }
   }
 
-  // 섀도 호스트가 런처를 새로 그리면 다음 주기 스캔(최대 1.2초)까지 원본이 잠깐 보인다.
-  // 숨긴 런처가 든 섀도 트리의 자식 변화를 감시해 바로 다시 숨긴다. (body 감시자는 섀도 안을 못 본다)
+  // 숨길 대상을 다시 정한다. 섀도 호스트는 상태에 따라 런처가 바뀌거나 사라지므로(연재관: 창이 열리면 탭이
+  // 사라짐 / 세계 중계판: 접힌 막대 ↔ 펼친 창 ↔ 꺼진 점) 대상이 바뀌면 예전 대상은 되돌린다.
+  // 그래야 펼쳐진 창이 숨겨진 채 남거나, 창 안의 엉뚱한 버튼이 숨겨지지 않는다.
+  function syncHideTarget(item, el) {
+    const next = el && el.isConnected ? hideTargetOf(el) : null;
+    if (item.hideEl && item.hideEl !== next) setHidden(item.hideEl, false);
+    item.hideEl = next;
+    if (next) setHidden(next, true);
+  }
+
+  // 섀도 호스트 안이 바뀌면(창이 열림·접힘·안내 카드) 다음 주기 스캔을 기다리지 않고 바로 숨길 대상을 다시 정한다.
+  // 감시 콜백은 화면을 그리기 전에 돌아서, 펼친 창이 숨겨진 채 보이거나 런처가 잠깐 비치는 일이 없다.
+  // (body 감시자는 섀도 안을 못 본다.) 너무 잦으면 100ms에 한 번으로 묶고 마지막 변화는 꼭 반영한다.
   const shadowObservers = new Map(); // host -> MutationObserver
+  const shadowRefresh = new Map();   // host -> { at, timer }
+  const SHADOW_ATTRS = ["hidden", "open", "aria-expanded", "data-state", "data-collapsed", "data-off", "data-docked"];
+
+  function refreshShadowHost(host) {
+    const entry = entries.get(host);
+    if (entry) syncHideTarget(entry, host);
+    for (const proxy of proxies.values()) {
+      if (proxy.live === host) syncHideTarget(proxy, host);
+    }
+  }
+
+  function refreshShadowSoon(host) {
+    let rec = shadowRefresh.get(host);
+    if (!rec) { rec = { at: -1e9, timer: null }; shadowRefresh.set(host, rec); }
+    const now = performance.now();
+    if (now - rec.at >= 100) {
+      rec.at = now;
+      refreshShadowHost(host);
+    } else if (!rec.timer) {
+      rec.timer = setTimeout(() => { rec.timer = null; rec.at = performance.now(); refreshShadowHost(host); }, 100);
+    }
+    wake(300);
+  }
+
   function watchShadow(host) {
     if (!host?.shadowRoot || shadowObservers.has(host)) return;
-    const mo = new MutationObserver(() => wake(300));
+    const mo = new MutationObserver(() => refreshShadowSoon(host));
     try {
-      mo.observe(host.shadowRoot, { childList: true, subtree: true });
+      mo.observe(host.shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: SHADOW_ATTRS });
       shadowObservers.set(host, mo);
     } catch {}
   }
   function unwatchShadow(host) {
+    const rec = host && shadowRefresh.get(host);
+    if (rec) { clearTimeout(rec.timer); shadowRefresh.delete(host); }
     const mo = host && shadowObservers.get(host);
     if (!mo) return;
     mo.disconnect();
     shadowObservers.delete(host);
   }
 
+  // 펼치기·열기처럼 동작만 말하는 이름은 서랍 타일 이름으로 쓸모가 없다 → 확장 이름으로 바꾼다
+  const GENERIC_LABEL = /^(펼치기|접기|열기|닫기|더\s?보기|메뉴|보기|expand|collapse|open|close|toggle|menu|more|show|hide)$/i;
+  function ownerNameOf(el) {
+    const id = ownerExtIdFor(el);
+    return (id && enabledExts?.get(id)) || "";
+  }
+
   function labelOf(el) {
+    // 버튼을 감싼 작은 위젯(세계 중계판)은 상태마다 버튼 이름이 바뀌므로(펼치기 / 다시 사용하기) 확장 이름을 쓴다
+    if (el.shadowRoot && !el.getAttribute("aria-label") && !el.title) {
+      const found = findShadowLauncher(el);
+      if (found && found.box !== found.button && found.box !== el) {
+        const owner = ownerNameOf(el);
+        if (owner) return owner.slice(0, 20);
+      }
+    }
     const btn = innerButtonOf(el);
     const t = (el.getAttribute("aria-label") || el.title || btn?.getAttribute("aria-label") || btn?.title || "").trim();
-    if (t) return t.replace(/\s*(열기|열림|닫기|토글)$/g, "").slice(0, 20) || t.slice(0, 20);
+    if (t) {
+      const label = t.replace(/\s*(열기|열림|닫기|토글)$/g, "").slice(0, 20) || t.slice(0, 20);
+      if (GENERIC_LABEL.test(label.trim())) {
+        const owner = ownerNameOf(el);
+        if (owner) return owner.slice(0, 20);
+      }
+      return label;
+    }
     const text = ((el.textContent || "") + " " + (btn && btn.getRootNode() !== document ? btn.textContent || "" : ""))
       .replace(/\d+/g, "").replace(/\s+/g, " ").trim();
     if (text) return text.slice(0, 12);
@@ -259,9 +425,17 @@
   }
 
   function extractIconHtml(el) {
-    const src = el.matches("svg,img")
-      ? el
-      : el.querySelector("svg, img") || shadowLauncherOf(el)?.querySelector("svg, img") || shadowQuery(el, "svg, img");
+    let src = el.matches("svg,img") ? el : el.querySelector("svg, img");
+    if (!src && el.shadowRoot) {
+      const found = findShadowLauncher(el);
+      if (found) {
+        // 위젯형 런처는 위젯 안의 첫 그림(세계 중계판: 지구본)이 버튼 그림(펼치기 화살표)보다 그 확장을 잘 나타낸다
+        const box = found.box === el ? el.shadowRoot : found.box;
+        src = box.querySelector("svg, img") || found.button.querySelector("svg, img");
+      } else {
+        src = shadowQuery(el, "svg, img");
+      }
+    }
     if (!src) return "";
     const clone = sanitizeNode(src.cloneNode(true));
     clone.removeAttribute("style");
@@ -336,6 +510,7 @@
     const tokens = new Set();
     if (el.id) tokens.add("#" + el.id);
     for (const c of el.classList) tokens.add("." + c);
+    for (const n of dataAttrNames(el)) tokens.add("[" + n);
     for (const child of el.querySelectorAll("*")) {
       if (child.id) tokens.add("#" + child.id);
       for (const c of child.classList) tokens.add("." + c);
@@ -344,9 +519,9 @@
     return ownerExtIdForTokens([...tokens]);
   }
 
-  // 셀렉터 문자열에서 id/클래스 토큰 추출 (예: "#ooc-root", ".tb-launcher")
+  // 셀렉터 문자열에서 id/클래스/data 속성 토큰 추출 (예: "#ooc-root", ".tb-launcher", "[data-world-board")
   function selectorTokens(selector) {
-    return selector.match(/[#.][A-Za-z0-9_-]+/g) || [];
+    return selector.match(/[#.][A-Za-z0-9_-]+|\[data-[A-Za-z0-9_-]+/g) || [];
   }
 
   // ---------- 알람 배지 감지 ----------
@@ -361,7 +536,7 @@
       if (el.children.length) continue;
       const text = (el.textContent || "").trim();
       if (!/^\d{1,3}$/.test(text)) continue;
-      if (el.hidden) continue;
+      if (el.hidden || !hasBox(el)) continue; // 조상이 display:none이면(접힌 위젯 속 숫자) 안 보이는 숫자다
       let cs;
       try { cs = getComputedStyle(el); } catch { continue; }
       if (cs.display === "none") continue;
@@ -434,7 +609,7 @@
       if (e.button !== 0) return;
       const target = getTarget?.();
       // 누르는 동안 원본을 타일 자리에 겹쳐 둔다(패널을 런처 위치 기준으로 띄우는 확장 대응)
-      const inner = target ? innerButtonOf(target) || target : null;
+      const inner = target ? anchorTargetOf(target) : null;
       if (inner) anchorTo(inner, tile.getBoundingClientRect());
       const forwarded = target ? forwardPointerDown(target, e) : null;
       const onCancel = () => { document.removeEventListener("pointerup", onUp, true); if (inner) unanchor(inner, ANCHOR_HOLD_MS); };
@@ -527,9 +702,15 @@
     };
   }
 
+  // 신호를 보낼 요소. 섀도 호스트에 지금 런처가 없으면 null(호스트에 보내도 안쪽 확장은 못 받는다).
+  function forwardTargetOf(el) {
+    return innerButtonOf(el) || (el.shadowRoot ? null : el);
+  }
+
   function forwardPointerDown(el, e) {
     if (!el) return null;
-    const target = innerButtonOf(el) || el;
+    const target = forwardTargetOf(el);
+    if (!target) return null;
     try {
       const opts = pointerOpts(e, 1);
       target.dispatchEvent(new PointerEvent("pointerdown", {
@@ -552,12 +733,25 @@
   // 분리된(detached) 요소여도 클릭 리스너는 살아 있으므로 신호를 보낼 수 있다
   function forwardClick(el) {
     if (!el) return false;
-    const target = innerButtonOf(el) || el;
+    const target = forwardTargetOf(el);
+    if (!target) return false;
     try {
       target.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, composed: true, view: window, button: 0 }));
       target.click();
       return true;
     } catch { return false; }
+  }
+
+  // 타일을 눌렀는데 섀도 호스트에 누를 런처가 없을 때 알려 줄 말
+  function noLauncherMessage(el) {
+    // 호스트가 화면에 있으면 창이 열려 있어서 런처를 내린 것(연재관 창, 펼친 중계판), 없으면 이 화면에서 안 쓰는 확장
+    return hasBox(el) ? "이미 열려 있어요." : "지금 화면에서는 열 수 없어요.";
+  }
+
+  // 누른 뒤: 섀도 위젯은 상태가 바로 바뀌므로(접힌 막대 → 펼친 창) 숨김 대상을 즉시 다시 정하고, 늦게 그리는 확장을 위해 곧 한 번 더 본다
+  function afterActivate(el) {
+    if (el?.shadowRoot) refreshShadowHost(el);
+    wake(250, 0);
   }
 
   // ---------- 자동 수집 (원본은 제자리에서 숨김) ----------
@@ -588,19 +782,34 @@
     const label = labelOf(el);
     const iconHtml = extractIconHtml(el); // 숨기기 전에 추출
     const key = "auto:" + sig;
-    const entry = { kind: "auto", key, el, sig, label, lastAlarm: -1 };
+    // 확장 목록을 아직 못 받았으면 이름을 나중에 한 번 더 정한다(펼치기 같은 이름 대신 확장 이름을 쓰기 위해)
+    const entry = { kind: "auto", key, el, sig, label, lastAlarm: -1, relabel: !enabledExts };
     entry.cell = makeCell(key, label, iconHtml, () => {
       setTimeout(() => closePanel(), 80);
-      forwardClick(entry.el);
+      if (!forwardClick(entry.el)) { toast(noLauncherMessage(entry.el)); return; }
+      afterActivate(entry.el);
     }, () => entry.el);
-    entry.hideEl = hideTargetOf(el);
-    setHidden(entry.hideEl, true);
+    syncHideTarget(entry, el);
     itemsBox.append(entry.cell);
     entries.set(el, entry);
     pendingSince.delete(el);
     ensureOrderKey(key);
     layoutItems();
     updateBadges();
+    if (settingsView) renderSettings();
+  }
+
+  // 담을 때 확장 목록이 아직 없어서 정하지 못한 이름을 다시 정한다(한 번만)
+  function relabelEntry(entry) {
+    entry.relabel = false;
+    const label = labelOf(entry.el);
+    if (!label || label === entry.label) return;
+    entry.label = label;
+    markDirty();
+    entry.cell.querySelector(".exd-cell-label").textContent = label;
+    entry.cell.querySelector(".exd-tile").title = label;
+    const letter = entry.cell.querySelector(".exd-tile-letter"); // 그림이 없어 첫 글자로 그린 타일
+    if (letter) letter.textContent = label.trim().charAt(0).toUpperCase() || "?";
     if (settingsView) renderSettings();
   }
 
@@ -673,7 +882,12 @@
       const target = findLiveRuleEl(rule.selector) || proxy.lastLiveEl;
       if (!target) { toast("이 아이콘을 아직 한 번도 본 적이 없어요. 원래 화면에 한 번 들어갔다 와주세요.", true); return; }
       setTimeout(() => closePanel(), 80);
-      if (!forwardClick(target)) toast("아이콘 실행에 실패했어요.", true);
+      if (!forwardClick(target)) {
+        if (target.shadowRoot) toast(noLauncherMessage(target));
+        else toast("아이콘 실행에 실패했어요.", true);
+        return;
+      }
+      afterActivate(target);
     }, () => findLiveRuleEl(rule.selector) || proxy.lastLiveEl);
     itemsBox.append(proxy.cell);
     proxies.set(rule.selector, proxy);
@@ -719,8 +933,7 @@
       proxy.removedFromAddons = removedFromAddons;
       proxy.cell.classList.toggle("is-away", removedFromAddons);
       if (live) {
-        if (!proxy.hideEl || !proxy.hideEl.isConnected) proxy.hideEl = hideTargetOf(live);
-        setHidden(proxy.hideEl, true);
+        syncHideTarget(proxy, live);
         watchShadow(live);
         if (!rule.icon) {
           const iconHtml = extractIconHtml(live);
@@ -730,7 +943,7 @@
             void saveState();
           }
         }
-        if (alarmPass) setCellAlarm(proxy, alarmCountOf(live));
+        if (alarmPass) setCellAlarm(proxy, alarmCountOf(alarmRootOf(live)));
       } else {
         setCellAlarm(proxy, 0);
       }
@@ -807,6 +1020,7 @@
   // ---------- 주기 스캔 ----------
   function scan() {
     const t0 = debugStats ? performance.now() : 0;
+    launcherCache = new Map(); // 이번 스캔 동안만 섀도 런처 판정을 재사용
     try {
       const now = Date.now();
       lastScanAt = now;
@@ -851,17 +1065,18 @@
 
       for (const entry of entries.values()) {
         if (entry.el.isConnected) {
-          // 소유 확장이 런처를 새로 그렸으면 숨길 대상을 다시 찾아 숨긴다
-          if (!entry.hideEl || !entry.hideEl.isConnected) entry.hideEl = hideTargetOf(entry.el);
-          setHidden(entry.hideEl, true);
+          // 소유 확장이 런처를 새로 그렸거나 상태가 바뀌었으면(창이 열려 런처가 사라짐 등) 숨길 대상을 다시 정한다
+          syncHideTarget(entry, entry.el);
           watchShadow(entry.el);
+          if (entry.relabel && enabledExts) relabelEntry(entry);
         }
-        if (alarmPass) setCellAlarm(entry, alarmCountOf(entry.el));
+        if (alarmPass) setCellAlarm(entry, alarmCountOf(alarmRootOf(entry.el)));
       }
       updateBadges();
     } catch (err) {
       console.warn("[확장 서랍] scan error:", err);
     } finally {
+      launcherCache = null;
       if (scanDirty) { quietScans = 0; scanDelay = SCAN_MS; }
       else if (++quietScans >= QUIET_STEPS) { quietScans = 0; scanDelay = Math.min(SCAN_MAX_MS, scanDelay * 2); }
       scanDirty = false;
@@ -1242,7 +1457,10 @@
   function pickRootFrom(target) {
     let el = target instanceof Element ? target : null;
     if (!el || isOurs(el)) return null;
-    let cur = el.closest("button,a,[role='button']") || el;
+    // 섀도 호스트(격리 공간): 바깥에선 호스트만 보인다. 호스트가 화면 전체를 덮는 투명 층(세계 중계판)이어도
+    // 안쪽에 런처가 있으면 호스트를 담는다(숨김·클릭은 안쪽 런처에 한다).
+    if (el.shadowRoot) return findShadowLauncher(el) || smallHostButton(el) ? el : null;
+    let cur = el.closest(BTN_SELECTOR) || el;
     if (isOurs(cur)) return null;
     while (cur.parentElement && cur.parentElement !== document.body) {
       const p = cur.parentElement;
@@ -1258,9 +1476,51 @@
     return cur;
   }
 
+  // 픽 모드 강조 테두리 자리: 섀도 호스트는 호스트 대신 안쪽 런처 상자
+  function pickRectOf(root) {
+    if (root.shadowRoot) {
+      const found = findShadowLauncher(root);
+      const box = found ? (found.box === root ? found.button : found.box) : smallHostButton(root);
+      if (box) return box.getBoundingClientRect();
+    }
+    return root.getBoundingClientRect();
+  }
+
+  function selectsOnly(selector, el) {
+    try {
+      const list = document.querySelectorAll(selector);
+      return list.length === 1 && list[0] === el;
+    } catch { return false; }
+  }
+
+  // 상태에 따라 붙었다 떨어지는 속성은 셀렉터로 쓰면 곧 어긋난다
+  const STATE_ATTR = /(^|-)(state|open|opened|active|selected|checked|pressed|expanded|collapsed|hover|focus|focused|disabled|loading|busy|on|off|visible|hidden|count|badge)(-|$)/;
+
+  // 직접 담은 아이콘을 다시 찾을 셀렉터. 오래 버티는 순서로 고른다:
+  // 아이디 → data-* 속성 이름 → data-* 속성 값 → 고유한 클래스 하나 → (예전 방식) 클래스 두 개 + 이름표.
+  // 이름표(aria-label)는 상태 따라 바뀌는 확장이 많아 마지막에만 쓴다
+  // (세계 중계판 지구본: "세계 중계판 열기 · 활성 3" ↔ "세계 중계판 접기").
   function selectorFor(el) {
     if (el.id) return "#" + CSS.escape(el.id);
-    const parts = [el.tagName.toLowerCase()];
+    const tag = el.tagName.toLowerCase();
+    const names = dataAttrNames(el).filter((n) => !STATE_ATTR.test(n.slice(5)));
+    for (const n of names) {
+      const sel = `${tag}[${CSS.escape(n)}]`;
+      if (selectsOnly(sel, el)) return sel;
+    }
+    for (const n of names) {
+      const v = el.getAttribute(n);
+      if (!v || v.length > 60) continue;
+      const sel = `${tag}[${CSS.escape(n)}="${CSS.escape(v)}"]`;
+      if (selectsOnly(sel, el)) return sel;
+    }
+    for (const c of el.classList) {
+      // 상태 클래스와 Tailwind 꾸밈 클래스(hover:…, w-[30px] 등)는 우연히 하나뿐이어도 곧 겹치거나 바뀐다
+      if (STATE_ATTR.test(c) || /[:[\]/]/.test(c)) continue;
+      const sel = `${tag}.${CSS.escape(c)}`;
+      if (selectsOnly(sel, el)) return sel;
+    }
+    const parts = [tag];
     const cls = Array.from(el.classList).slice(0, 2);
     for (const c of cls) parts.push("." + CSS.escape(c));
     const label = el.getAttribute("aria-label");
@@ -1296,7 +1556,7 @@
   function onPickMove(e) {
     const root = pickRootFrom(e.target);
     if (!root) { pickHighlight.style.display = "none"; return; }
-    const r = root.getBoundingClientRect();
+    const r = pickRectOf(root);
     pickHighlight.style.display = "";
     pickHighlight.style.top = `${r.top - 3}px`;
     pickHighlight.style.left = `${r.left - 3}px`;
@@ -1373,6 +1633,8 @@
     unanchorAll();
     releaseAll();
     for (const host of Array.from(shadowObservers.keys())) unwatchShadow(host);
+    for (const rec of shadowRefresh.values()) clearTimeout(rec.timer);
+    shadowRefresh.clear();
     for (const fn of cleanupFns.splice(0)) { try { fn(); } catch {} }
     fab?.remove(); topbarBtn?.remove(); panel?.remove();
     hideStyleTag?.remove();
